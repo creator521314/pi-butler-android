@@ -8,7 +8,7 @@
 - 私钥文件选择器（SAF），密钥与口令本地持久化，私钥掩码显示
 - Overview 指标卡片 + 节流横幅，Charts 实时折线图
 - 按 WiFi SSID 自动切换连接地址（家中走内网、出门走公网）
-- 远程 Shell：执行任意命令并显示 stdout/stderr/退出码
+- 远程 Shell：交互式 PTY 终端（支持 sudo 密码输入）+ 单命令模式
 - SFTP 文件浏览器：目录浏览、上传、下载，无需手输路径
 - Wake on LAN：配置多个目标电脑，由树莓派在局域网内发送魔术包唤醒
 - 支持 ssh-ed25519 密钥（Bouncy Castle）
