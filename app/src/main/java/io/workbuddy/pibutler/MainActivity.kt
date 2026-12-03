@@ -41,10 +41,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.ChannelSftp
 import org.json.JSONArray
@@ -194,6 +196,14 @@ object Store {
     var cmdText by mutableStateOf("uptime")
     var cmdOutput by mutableStateOf("")
     var cmdBusy by mutableStateOf(false)
+
+    // 交互式终端（带 PTY，可输入 sudo 密码）
+    var shellActive by mutableStateOf(false)
+    var shellOutput by mutableStateOf("")
+    var shellInput by mutableStateOf("")
+    var shellHideTyping by mutableStateOf(false)
+    private var shellChannel: ChannelShell? = null
+    private var shellReadJob: Job? = null
     var browsePath by mutableStateOf("/home/")
     var uploadName by mutableStateOf("")
     var uploadUri: android.net.Uri? = null
@@ -427,6 +437,70 @@ object Store {
         return out.toString()
     }
 
+    private fun shellClean(text: String): String = text
+        .replace(Regex("\u001B\\[[0-?]*[ -/]*[@-~]"), "")
+        .replace("\r", "")
+
+    private fun shellAppend(text: String) {
+        shellOutput = (shellOutput + text).takeLast(20000)
+    }
+
+    fun startShell(cols: Int = 100, rows: Int = 30) {
+        if (shellActive) return
+        val s = session ?: throw IllegalStateException("Not connected")
+        val ch = s.openChannel("shell") as ChannelShell
+        ch.setPty(true)
+        ch.setPtyType("xterm-256color", cols, rows, 0, 0)
+        ch.connect(10_000)
+        shellChannel = ch
+        shellActive = true
+        shellOutput = "Interactive shell started (PTY: xterm-256color)\n"
+        log("Interactive shell started")
+        shellReadJob = scope.launch {
+            val buf = ByteArray(8192)
+            val input = ch.inputStream
+            try {
+                while (isActive) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    val text = shellClean(String(buf, 0, n, Charsets.UTF_8))
+                    withContext(Dispatchers.Main) { shellAppend(text) }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { shellAppend("\n[shell error: ${e.message}]\n") }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    shellActive = false
+                    shellAppend("\n[shell closed]\n")
+                }
+                runCatching { ch.disconnect() }
+                if (shellChannel === ch) shellChannel = null
+            }
+        }
+    }
+
+    fun sendShell(text: String, newline: Boolean = true) {
+        val ch = shellChannel ?: throw IllegalStateException("Shell not started")
+        val payload = if (newline) "$text\n" else text
+        scope.launch(Dispatchers.IO) {
+            ch.outputStream.write(payload.toByteArray(Charsets.UTF_8))
+            ch.outputStream.flush()
+        }
+    }
+
+    fun stopShell() {
+        shellReadJob?.cancel()
+        shellReadJob = null
+        runCatching { shellChannel?.disconnect() }
+        shellChannel = null
+        if (shellActive) {
+            shellActive = false
+            shellAppend("\n[shell stopped]\n")
+        }
+    }
+
+    fun clearShell() { shellOutput = "" }
+
     fun runCommand(cmd: String) {
         if (cmd.isBlank()) return
         cmdBusy = true
@@ -478,6 +552,7 @@ object Store {
     }
 
     fun connect() {
+        stopShell()
         if (job?.isActive == true) disconnect()
         startMs = System.currentTimeMillis()
         job = scope.launch {
@@ -518,6 +593,7 @@ object Store {
     }
 
     fun disconnect() {
+        stopShell()
         job?.cancel(); job = null
         runCatching { session?.disconnect() }
         session = null
@@ -917,28 +993,79 @@ fun ConnectTab() {
 
 @Composable
 fun ShellTab() {
+    var mode by remember { mutableIntStateOf(0) } // 0 = interactive, 1 = one-shot
+    val scroll = rememberScrollState()
+    LaunchedEffect(Store.shellOutput) {
+        if (mode == 0) scroll.animateScrollTo(scroll.maxValue)
+    }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Remote Shell", style = MaterialTheme.typography.titleLarge)
-        Text("Execute a command on the Pi through the existing SSH session.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        OutlinedTextField(
-            value = Store.cmdText, onValueChange = { Store.cmdText = it },
-            label = { Text("Command") }, modifier = Modifier.fillMaxWidth(), singleLine = true
-        )
-        Button(
-            onClick = { Store.runCommand(Store.cmdText) },
-            enabled = Store.connected && !Store.cmdBusy,
-            modifier = Modifier.fillMaxWidth().height(48.dp)
-        ) { Text(if (Store.cmdBusy) "Running..." else "▶ Run command") }
-        Card(Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 480.dp)) {
-            Text(
-                Store.cmdOutput.ifEmpty { "Output appears here..." },
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.verticalScroll(rememberScrollState()).padding(12.dp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { mode = 0 }, modifier = Modifier.weight(1f)) { Text("Interactive") }
+            OutlinedButton(onClick = { mode = 1 }, modifier = Modifier.weight(1f)) { Text("Single command") }
+        }
+
+        if (mode == 0) {
+            Text("PTY shell — supports sudo and password prompts.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { runCatching { Store.startShell() }
+                    .onFailure { Store.shellOutput = "Failed to start shell: ${it.message}" } },
+                    enabled = Store.connected && !Store.shellActive,
+                    modifier = Modifier.weight(1f)) { Text("Start shell") }
+                OutlinedButton(onClick = { Store.stopShell() }, enabled = Store.shellActive,
+                    modifier = Modifier.weight(1f)) { Text("Stop") }
+                OutlinedButton(onClick = { Store.clearShell() }) { Text("Clear") }
+            }
+            Card(Modifier.fillMaxWidth().heightIn(min = 260.dp, max = 520.dp)) {
+                Text(
+                    Store.shellOutput.ifEmpty { "Press Start shell..." },
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.verticalScroll(scroll).padding(12.dp)
+                )
+            }
+            OutlinedTextField(
+                value = Store.shellInput, onValueChange = { Store.shellInput = it },
+                label = { Text("Command / password") },
+                modifier = Modifier.fillMaxWidth(), singleLine = true,
+                visualTransformation = if (Store.shellHideTyping)
+                    androidx.compose.ui.text.input.PasswordVisualTransformation()
+                else androidx.compose.ui.text.input.VisualTransformation.None
             )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    val line = Store.shellInput
+                    runCatching { Store.sendShell(line) }.onFailure { Store.shellOutput = "Send failed: ${it.message}" }
+                    Store.shellInput = ""
+                }, enabled = Store.shellActive, modifier = Modifier.weight(1f)) { Text("Send ⏎") }
+                OutlinedButton(onClick = { runCatching { Store.sendShell("\u0003", false) } },
+                    enabled = Store.shellActive) { Text("Ctrl+C") }
+                OutlinedButton(onClick = { runCatching { Store.sendShell("\u0004", false) } },
+                    enabled = Store.shellActive) { Text("Ctrl+D") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = Store.shellHideTyping, onCheckedChange = { Store.shellHideTyping = it })
+                Text("Hide typing (for passwords)", style = MaterialTheme.typography.labelSmall)
+            }
+        } else {
+            Text("One-shot command: stdout + stderr + exit code.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedTextField(
+                value = Store.cmdText, onValueChange = { Store.cmdText = it },
+                label = { Text("Command") }, modifier = Modifier.fillMaxWidth(), singleLine = true
+            )
+            Button(onClick = { Store.runCommand(Store.cmdText) },
+                enabled = Store.connected && !Store.cmdBusy,
+                modifier = Modifier.fillMaxWidth().height(48.dp)
+            ) { Text(if (Store.cmdBusy) "Running..." else "▶ Run command") }
+            Card(Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 480.dp)) {
+                Text(Store.cmdOutput.ifEmpty { "Output appears here..." },
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.verticalScroll(rememberScrollState()).padding(12.dp))
+            }
         }
     }
 }
